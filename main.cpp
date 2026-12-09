@@ -1,0 +1,1574 @@
+#include <iostream>
+#include <memory>
+#include <cstdlib>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <iterator>
+#include <algorithm>
+#include <ios>
+#include <locale>
+#include <memory>
+#include <fftw3.h>
+
+#include <QApplication>
+#include <QAction>
+#include <QProcessEnvironment>
+#include <QTemporaryFile>
+#include <QTemporaryDir>
+#include <QDateTime>
+#include <QLocale>
+#include <QTranslator>
+#include <QCoreApplication>
+#include <QRegularExpression>
+#include <QObject>
+#include <QSettings>
+#include <QSysInfo>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <QStringList>
+#include <QTextStream>
+#include <QLockFile>
+#include <QSplashScreen>
+#include <QStatusBar>
+#include <QCommandLineParser>
+#include <QCommandLineOption>
+#include <QTimer>
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QSqlError>
+#include <QVariant>
+#include <QByteArray>
+#include <QBitArray>
+#include <QMetaType>
+#include <QPushButton>
+#include <QMessageBox>
+#include <QProgressDialog>
+
+#include "Configuration.hpp"
+#include "ExceptionCatchingApplication.hpp"
+#include "Logger.hpp"
+#include "PerformanceTrace.hpp"
+#include "prerelease_expiry.h"
+#include "revision_utils.hpp"
+#include "MetaDataRegistry.hpp"
+#include "qt_helpers.hpp"
+#include "widgets/DubxTheme.hpp"
+#include "widgets/DubxDialogFit.hpp"
+#include "L10nLoader.hpp"
+#include "SettingsGroup.hpp"
+//#include "TraceFile.hpp"
+#include "DUBXLogging.hpp"
+#include "DubxFileNames.hpp"
+#include "MultiSettings.hpp"
+#include "widgets/mainwindow.h"
+#include "Audio/AudioInputSource.hpp"
+#include "Audio/soundout.h"
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+#include <QUuid>
+#include "BestSPApplicationTestController.hpp"
+#include "WaitFeaturesApplicationTestController.hpp"
+#include "OperatingBandApplicationTestController.hpp"
+#include "Audio/BWFFile.hpp"
+#include "Audio/FixtureAudioInput.hpp"
+#include "Audio/FixtureSoundOutput.hpp"
+#include "Ft8TxLoopbackTestController.hpp"
+#include "JttyTxLoopbackTestController.hpp"
+#include "WavDecodeTestController.hpp"
+#include "LiveAudioTestController.hpp"
+#include "ReceiveHandoffTestController.hpp"
+#include <QAudioFormat>
+#endif
+#include "commons.h"
+#include "DecoderIpc.hpp"
+#include "lib/init_random_seed.h"
+#include "Radio.hpp"
+#include "models/FrequencyList.hpp"
+#include "widgets/SplashScreen.hpp"
+#include "widgets/MessageBox.hpp"       // last to avoid nasty MS macro definitions
+
+extern "C" {
+  // Fortran procedures we need
+  void four2a_(_Complex float *, int * nfft, int * ndim, int * isign, int * iform, int len);
+  void jtty_release_fft_resources();
+}
+
+namespace
+{
+#if QT_VERSION < QT_VERSION_CHECK (5, 15, 0)
+  struct RNGSetup
+  {
+    RNGSetup ()
+    {
+      // one time seed of pseudo RNGs from current time
+      auto seed = QDateTime::currentMSecsSinceEpoch ();
+      qsrand (seed);            // this is good for rand() as well
+    }
+  } seeding;
+#endif
+
+  void safe_stream_QVariant (boost::log::record_ostream& os, QVariant const& v)
+  {
+    switch (static_cast<QMetaType::Type> (v.type ()))
+      {
+      case QMetaType::QByteArray:
+        os << "0x"
+#if QT_VERSION >= QT_VERSION_CHECK (5, 9, 0)
+           << v.toByteArray ().toHex (':').toStdString ()
+#else
+           << v.toByteArray ().toHex ().toStdString ()
+#endif
+          ;
+        break;
+
+      case QMetaType::QBitArray:
+        {
+          auto const& bits = v.toBitArray ();
+          os << "0b";
+          for (int i = 0; i < bits.size (); ++ i)
+            {
+              os << (bits[i] ? '1' : '0');
+            }
+        }
+        break;
+
+      default:
+        os << v.toString ();
+      }
+  }
+
+  // First start of this instance (it has no settings file yet): take over the settings and the
+  // logbook of the WSJT-X instance of the same name, so that DUBX comes up with the operator's
+  // callsign, rig, audio devices and frequencies.  Copies only; nothing of WSJT-X is touched, and
+  // an existing DUBX configuration is never overwritten (updating DUBX keeps its own settings).
+  // Returns a line for the log, empty if there was nothing to do.
+  QString adopt_wsjtx_profile (QString const& application_name)
+  {
+    QDir ours {QStandardPaths::writableLocation (QStandardPaths::ConfigLocation)};
+    auto const our_ini = ours.absoluteFilePath (application_name + ".ini");
+    if (QFileInfo::exists (our_ini) || !application_name.startsWith ("DUBX")) return {};
+    auto const their_name = "WSJT-X" + application_name.mid (4);    // "DUBX - rig" <- "WSJT-X - rig"
+    QDir theirs {QFileInfo {ours.absolutePath ()}.dir ().absoluteFilePath (their_name)};
+    QFile their_ini {theirs.absoluteFilePath (their_name + ".ini")};
+    if (!their_ini.open (QIODevice::ReadOnly)) return {};
+    auto text = their_ini.readAll ();
+    their_ini.close ();
+    // Directories WSJT-X keeps inside its own folder (saved audio, AzEl) move to ours;
+    // the settings file spells them with forward slashes or with doubled backslashes.
+    auto const from = theirs.absolutePath ();
+    auto const to = ours.absolutePath ();
+    text.replace (from.toUtf8 (), to.toUtf8 ());
+    text.replace (QDir::toNativeSeparators (from).replace ("\\", "\\\\").toUtf8 (),
+                  QDir::toNativeSeparators (to).replace ("\\", "\\\\").toUtf8 ());
+    if (!ours.mkpath (".")) return {};
+    QFile out {our_ini};
+    if (!out.open (QIODevice::WriteOnly | QIODevice::NewOnly) || out.write (text) != text.size ()) return {};
+    out.close ();
+    QStringList copied {"settings"};
+    QDir our_data {QStandardPaths::writableLocation (QStandardPaths::AppLocalDataLocation)};
+    QDir their_data {QFileInfo {our_data.absolutePath ()}.dir ().absoluteFilePath (their_name)};
+    if (our_data.mkpath ("."))
+      {
+        // the logbook: worked-before data; WSJT-X's names on its side, DUBX's on ours
+        for (auto const& name : {DubxFileNames::adif_log, DubxFileNames::text_log})
+          {
+            if (QFile::copy (their_data.absoluteFilePath (name.old), our_data.absoluteFilePath (name.current)))
+              copied << name.old;
+          }
+      }
+    return QString {"Adopted %1 from %2"}.arg (copied.join (", ")).arg (theirs.absolutePath ());
+  }
+
+  QString lock_file_details (QLockFile const& lock, QString const& path)
+  {
+    QStringList details {QCoreApplication::translate ("main", "Lock file: %1").arg (QDir::toNativeSeparators (path))};
+    qint64 pid;
+    QString hostname;
+    QString appname;
+    if (lock.getLockInfo (&pid, &hostname, &appname))
+      {
+        details << QCoreApplication::translate ("main", "Owner process: %1").arg (pid);
+        if (!appname.isEmpty ())
+          {
+            details << QCoreApplication::translate ("main", "Owner application: %1").arg (appname);
+          }
+        if (!hostname.isEmpty ())
+          {
+            details << QCoreApplication::translate ("main", "Owner host: %1").arg (hostname);
+          }
+      }
+    else
+      {
+        details << QCoreApplication::translate ("main", "Owner information is not available.");
+      }
+    return details.join ('\n');
+  }
+
+  QString diagnostic_text (QString text)
+  {
+    return text.replace ('\\', "\\\\")
+      .replace ('\n', "\\n")
+      .replace ('\r', "\\r")
+      .replace ('\t', "\\t")
+      .replace ('"', "\\\"");
+  }
+
+  char const * window_modality_name (Qt::WindowModality modality)
+  {
+    switch (modality)
+      {
+      case Qt::NonModal: return "NonModal";
+      case Qt::WindowModal: return "WindowModal";
+      case Qt::ApplicationModal: return "ApplicationModal";
+      }
+    return "Unknown";
+  }
+
+  void report_unexpected_modal (QWidget const& modal)
+  {
+    std::cerr << "WSJT-X startup smoke: unexpected modal window:"
+              << " class=" << modal.metaObject ()->className ()
+              << " objectName=\"" << diagnostic_text (modal.objectName ()).toStdString () << '"'
+              << " title=\"" << diagnostic_text (modal.windowTitle ()).toStdString () << '"'
+              << " visible=" << (modal.isVisible () ? "true" : "false")
+              << " modal=" << (modal.isModal () ? "true" : "false")
+              << " modality=" << window_modality_name (modal.windowModality ());
+
+    if (auto const *message_box = qobject_cast<QMessageBox const *> (&modal))
+      {
+        std::cerr << " text=\"" << diagnostic_text (message_box->text ()).toStdString () << '"'
+                  << " informativeText=\""
+                  << diagnostic_text (message_box->informativeText ()).toStdString () << '"';
+      }
+    if (auto const *progress_dialog = qobject_cast<QProgressDialog const *> (&modal))
+      {
+        std::cerr << " labelText=\""
+                  << diagnostic_text (progress_dialog->labelText ()).toStdString () << '"';
+      }
+    std::cerr << std::endl;
+  }
+
+  enum class LockFileAction
+  {
+    RemoveLockFile,
+    Retry,
+    Stop
+  };
+
+  struct LockFileRemovalResult
+  {
+    bool removed;
+    QString error;
+  };
+
+  LockFileRemovalResult remove_stale_lock_file (QLockFile& lock, QString const& path)
+  {
+    if (lock.removeStaleLockFile ())
+      {
+        return {true, QString {}};
+      }
+
+    QFile lock_file {path};
+    if (!lock_file.exists ())
+      {
+        return {true, QString {}};
+      }
+    if (lock_file.remove ())
+      {
+        return {true, QString {}};
+      }
+    return {false, QCoreApplication::translate ("main", "Remove error: %1").arg (lock_file.errorString ())};
+  }
+
+  LockFileAction query_lock_file_recovery (QLockFile const& lock, QString const& path)
+  {
+    MessageBox message_box {MessageBox::Question
+      , QCoreApplication::translate ("main", "Another instance may be running")
+      , MessageBox::NoButton};
+    message_box.setInformativeText (QCoreApplication::translate ("main", "DUBX could not lock its temporary instance file. "
+                                                                 "\n\nIf another DUBX window is still running, choose No. "
+                                                                 "\nUse a unique rig name to run more than one instance. "
+                                                                 "\n\nIf DUBX crashed or will not restart, choose Remove Lock File. "
+                                                                 "\nChoose Retry after closing the other instance."));
+    message_box.setDetailedText (lock_file_details (lock, path));
+
+    auto remove_button = message_box.addButton (QCoreApplication::translate ("main", "Remove Lock File"), MessageBox::ActionRole);
+    auto retry_button = message_box.addButton (MessageBox::Retry);
+    auto no_button = message_box.addButton (MessageBox::No);
+    message_box.setDefaultButton (retry_button);
+    message_box.setEscapeButton (no_button);
+
+    if (message_box.exec () == -1)
+      {
+        return LockFileAction::Stop;
+      }
+    auto clicked_button = message_box.clickedButton ();
+    if (remove_button == clicked_button)
+      {
+        return LockFileAction::RemoveLockFile;
+      }
+    if (retry_button == clicked_button)
+      {
+        return LockFileAction::Retry;
+      }
+    return LockFileAction::Stop;
+  }
+
+  bool test_mode_requested (int argc, char * argv[])
+  {
+    for (int i = 1; i < argc; ++i)
+      {
+        if (QByteArray {argv[i]} == QByteArrayLiteral ("--test-mode")) return true;
+      }
+    return false;
+  }
+}
+
+int main(int argc, char *argv[])
+{
+  PerformanceTrace::begin_run ("startup", "initial");
+  PerformanceTrace::Phase process_bootstrap {"process.bootstrap"};
+  init_random_seed ();
+
+  // make the Qt type magic happen
+  Radio::register_types ();
+  register_types ();
+
+  if (test_mode_requested (argc, argv)) QStandardPaths::setTestModeEnabled (true);
+  // Settings > General "Disable High-DPI scaling" (WS 3.2.1)
+  if (!QFile::exists (Configuration::high_dpi_off_file ())) QApplication::setAttribute (Qt::AA_EnableHighDpiScaling);
+
+  auto const env = QProcessEnvironment::systemEnvironment ();
+
+  ExceptionCatchingApplication a(argc, argv);
+  bool startup_smoke_test {false};
+  bool automated_test {false};
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+  bool live_audio_test {false};
+  bool jtty_live_audio_test {false};
+  bool jtty_tx_loopback_test {false};
+  bool ft8_tx_loopback_test {false};
+  bool receive_handoff_test {false};
+  bool qso_completion_test {false};
+  bool fox_hound_exchange_test {false};
+  bool best_sp_test {false};
+  bool wait_features_test {false};
+  bool operating_band_test {false};
+  bool jt4_wav_test {false};
+  bool jt9_wav_test {false};
+  bool jt65_wav_test {false};
+  bool q65_wav_test {false};
+  bool dub_wav_test {false};
+  bool fst4_wav_test {false};
+  bool fst4w_wav_test {false};
+  unsigned test_audio_speed {1};
+#endif
+  try
+    {
+      // LOG_INfO ("+++++++++++++++++++++++++++ Resources ++++++++++++++++++++++++++++");
+      // {
+      //   QDirIterator resources_iter {":/", QDirIterator::Subdirectories};
+      //   while (resources_iter.hasNext ())
+      //     {
+      //       LOG_INFO (resources_iter.next ());
+      //     }
+      // }
+      // LOG_INFO ("--------------------------- Resources ----------------------------");
+
+      QLocale locale;              // get the current system locale
+
+      // reset the C+ & C global locales to the classic C locale
+      std::locale::global (std::locale::classic ());
+
+      // Override programs executable basename as application name.
+      a.setApplicationName ("DUBX");   // modified build: see TRADEMARK.md; not WSJT-X
+      a.setApplicationVersion (version ());
+
+      QCommandLineParser parser;
+      parser.setApplicationDescription ("\n" PROJECT_DESCRIPTION);
+      auto help_option = parser.addHelpOption ();
+      auto version_option = parser.addVersionOption ();
+
+      // support for multiple instances running from a single installation
+      QCommandLineOption rig_option (QStringList {} << "r" << "rig-name"
+                                     , "Where <rig-name> is for multi-instance support."
+                                     , "rig-name");
+      parser.addOption (rig_option);
+
+      QCommandLineOption n1mm_tcp_port_option (QStringList {} << "p" << "n1mm-tcp-port" << "n1mm_tcp_port"
+                                        , "N1MM Logger+ TCP port number."
+                                        , "TCP port");
+      parser.addOption (n1mm_tcp_port_option);
+
+      QCommandLineOption mode_option (QStringList {} << "mode"
+                                     , "Startup mode (ft8, ft4, jtty)."
+                                     , "mode");
+      parser.addOption (mode_option);
+
+      // support for start up configuration
+      QCommandLineOption cfg_option (QStringList {} << "c" << "config"
+                                     , "Where <configuration> is an existing one."
+                                     , "configuration");
+      parser.addOption (cfg_option);
+
+      // support for UI language override (useful on Windows)
+      QCommandLineOption lang_option (QStringList {} << "l" << "language"
+                                     , "Where <language> is <lang-code>[-<country-code>]."
+                                     , "language");
+      parser.addOption (lang_option);
+
+      QCommandLineOption test_option (QStringList {} << "test-mode"
+                                      , "Writable files in test location.  Use with caution, for testing only.");
+      parser.addOption (test_option);
+
+      QCommandLineOption startup_smoke_test_option (
+        QStringList {} << "startup-smoke-test",
+        "Start the application, process initial GUI events, and exit.");
+      parser.addOption (startup_smoke_test_option);
+
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+      QCommandLineOption live_audio_test_option (
+        QStringList {} << "live-audio-test",
+        "Feed a WAV fixture through the live receive path.", "wav-path");
+      parser.addOption (live_audio_test_option);
+      QCommandLineOption live_audio_expected_option (
+        QStringList {} << "live-audio-expected",
+        "Expected decoder output used by --live-audio-test.", "expected-path");
+      parser.addOption (live_audio_expected_option);
+      QCommandLineOption live_audio_data_dir_option (
+        QStringList {} << "live-audio-data-dir",
+        "Shipped decoder data used by --live-audio-test.", "directory");
+      parser.addOption (live_audio_data_dir_option);
+      QCommandLineOption live_audio_scheduling_option (
+        QStringList {} << "live-audio-ft8-stages",
+        "Check ordinary FT8 scheduling with two or three stages.", "count");
+      parser.addOption (live_audio_scheduling_option);
+      QCommandLineOption jtty_live_audio_test_option (
+        QStringList {} << "jtty-live-audio-test",
+        "Feed a WAV fixture through the live JTTY receive path.", "wav-path");
+      parser.addOption (jtty_live_audio_test_option);
+      QCommandLineOption jtty_live_audio_expected_option (
+        QStringList {} << "jtty-live-audio-expected",
+        "Expected message used by --jtty-live-audio-test.", "text-path");
+      parser.addOption (jtty_live_audio_expected_option);
+      QCommandLineOption jtty_tx_loopback_test_option (
+        QStringList {} << "jtty-tx-loopback-test",
+        "Capture two gaplessly queued JTTY messages to a WAV file.", "wav-path");
+      parser.addOption (jtty_tx_loopback_test_option);
+      QCommandLineOption ft8_tx_loopback_test_option (
+        QStringList {} << "ft8-tx-loopback-test",
+        "Capture one period-aligned FT8 transmission to a WAV file.", "wav-path");
+      parser.addOption (ft8_tx_loopback_test_option);
+      QCommandLineOption receive_handoff_test_option (
+        QStringList {} << "receive-handoff-test",
+        "Backlog two synthetic periods at the MainWindow receive boundary.");
+      parser.addOption (receive_handoff_test_option);
+      QCommandLineOption qso_completion_test_option (
+        QStringList {} << "qso-completion-test",
+        "Exercise QSO completion with automatic, prompt, or disabled logging; append -keep, -keep-call, or -keep-grid to retain fields.", "profile");
+      parser.addOption (qso_completion_test_option);
+      QCommandLineOption fox_hound_exchange_test_option (
+        QStringList {} << "fox-hound-exchange-test",
+        "Run the isolated classic Fox/Hound audio exchange test.", "station", "fox");
+      parser.addOption (fox_hound_exchange_test_option);
+      QCommandLineOption best_sp_test_option (
+        QStringList {} << "best-sp-test",
+        "Exercise Best S+P through the application with a scripted decoder and silent audio.");
+      parser.addOption (best_sp_test_option);
+      QCommandLineOption wait_features_test_option (
+        QStringList {} << "wait-features-test",
+        "Exercise Wait features through the application with a scripted decoder and silent audio.");
+      parser.addOption (wait_features_test_option);
+      QCommandLineOption operating_band_test_option (
+        QStringList {} << "operating-band-test",
+        "Exercise operating-band transitions and frequency-editor presentation with isolated fixtures.");
+      parser.addOption (operating_band_test_option);
+      QCommandLineOption jt4_wav_test_option (
+        QStringList {} << "jt4-wav-test",
+        "Decode a JT4 WAV through the application and repeat the decode.", "wav-path");
+      parser.addOption (jt4_wav_test_option);
+      QCommandLineOption jt4_wav_expected_option (
+        QStringList {} << "jt4-wav-expected",
+        "Message that must appear during both JT4 WAV decodes.", "message");
+      parser.addOption (jt4_wav_expected_option);
+      QCommandLineOption jt9_wav_test_option (
+        QStringList {} << "jt9-wav-test",
+        "Decode a JT9 WAV through the application and repeat the decode.", "wav-path");
+      parser.addOption (jt9_wav_test_option);
+      QCommandLineOption jt9_wav_expected_option (
+        QStringList {} << "jt9-wav-expected",
+        "Message that must appear during both JT9 WAV decodes.", "message");
+      parser.addOption (jt9_wav_expected_option);
+      QCommandLineOption jt65_wav_test_option (
+        QStringList {} << "jt65-wav-test",
+        "Decode a JT65 WAV through the application and repeat the decode.", "wav-path");
+      parser.addOption (jt65_wav_test_option);
+      QCommandLineOption jt65_wav_expected_option (
+        QStringList {} << "jt65-wav-expected",
+        "Message that must appear during both JT65 WAV decodes.", "message");
+      parser.addOption (jt65_wav_expected_option);
+      QCommandLineOption q65_wav_test_option (
+        QStringList {} << "q65-wav-test",
+        "Decode a Q65 WAV through the application and repeat the decode.", "wav-path");
+      parser.addOption (q65_wav_test_option);
+      QCommandLineOption q65_wav_expected_option (
+        QStringList {} << "q65-wav-expected",
+        "Message that must appear during both Q65 WAV decodes.", "message");
+      parser.addOption (q65_wav_expected_option);
+      QCommandLineOption dub_wav_test_option (
+        QStringList {} << "dub-wav-test",
+        "Decode a DUB WAV through the application and repeat the decode.", "wav-path");
+      parser.addOption (dub_wav_test_option);
+      QCommandLineOption dub_wav_expected_option (
+        QStringList {} << "dub-wav-expected",
+        "Message that must appear during both DUB WAV decodes.", "message");
+      parser.addOption (dub_wav_expected_option);
+      QCommandLineOption fst4_wav_test_option (
+        QStringList {} << "fst4-wav-test",
+        "Decode a FST4 WAV through the application and repeat the decode.", "wav-path");
+      parser.addOption (fst4_wav_test_option);
+      QCommandLineOption fst4_wav_expected_option (
+        QStringList {} << "fst4-wav-expected",
+        "Message that must appear during both FST4 WAV decodes.", "message");
+      parser.addOption (fst4_wav_expected_option);
+      QCommandLineOption fst4w_wav_test_option (
+        QStringList {} << "fst4w-wav-test",
+        "Decode a FST4W WAV through the application and repeat the decode.", "wav-path");
+      parser.addOption (fst4w_wav_test_option);
+      QCommandLineOption fst4w_wav_expected_option (
+        QStringList {} << "fst4w-wav-expected",
+        "Message that must appear during both FST4W WAV decodes.", "message");
+      parser.addOption (fst4w_wav_expected_option);
+      QCommandLineOption test_audio_speed_option (
+        QStringList {} << "test-audio-speed",
+        "JTTY fixture delivery speed (integer 1 through 4).", "factor", "1");
+      parser.addOption (test_audio_speed_option);
+#endif
+
+      if (!parser.parse (a.arguments ()))
+        {
+#if defined (Q_OS_WIN)
+          MessageBox::critical_message (nullptr, "Command line error", parser.errorText ());
+#else
+          std::cerr << parser.errorText ().toLocal8Bit ().constData () << std::endl;
+#endif
+          process_bootstrap.cancel ();
+          return -1;
+        }
+      else
+        {
+          if (parser.isSet (help_option))
+            {
+#if defined (Q_OS_WIN)
+              // Windows keeps the boxes: the release build (WSJT_CREATE_WINMAIN) has no console
+              MessageBox::information_message (nullptr, "Command line help", parser.helpText ());
+#else
+              std::cout << parser.helpText ().toLocal8Bit ().constData () << std::flush;
+#endif
+              process_bootstrap.cancel ();
+              return 0;
+            }
+          else if (parser.isSet (version_option))
+            {
+#if defined (Q_OS_WIN)
+              MessageBox::information_message (nullptr, "Application version", a.applicationVersion ());
+#else
+              std::cout << (a.applicationName () + ' ' + a.applicationVersion ()).toLocal8Bit ().constData ()
+                        << std::endl;
+#endif
+              process_bootstrap.cancel ();
+              return 0;
+            }
+          else if (parser.isSet ("help-all"))
+            {
+              // parse() accepts --help-all; only process() prints it (and exits)
+              parser.process (a);
+            }
+        }
+
+      startup_smoke_test = parser.isSet (startup_smoke_test_option);
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+      live_audio_test = parser.isSet (live_audio_test_option);
+      jtty_live_audio_test = parser.isSet (jtty_live_audio_test_option);
+      jtty_tx_loopback_test = parser.isSet (jtty_tx_loopback_test_option);
+      ft8_tx_loopback_test = parser.isSet (ft8_tx_loopback_test_option);
+      receive_handoff_test = parser.isSet (receive_handoff_test_option);
+      qso_completion_test = parser.isSet (qso_completion_test_option);
+      fox_hound_exchange_test = parser.isSet (fox_hound_exchange_test_option);
+      auto const fox_hound_station = parser.value (fox_hound_exchange_test_option);
+      if (fox_hound_exchange_test
+          && !QStringList {"fox", "hound", "compound"}.contains (fox_hound_station))
+        {
+          std::cerr << "--fox-hound-exchange-test requires fox, hound, or compound" << std::endl;
+          return EXIT_FAILURE;
+        }
+      auto const qso_completion_profile = parser.value (qso_completion_test_option);
+      auto const qso_logging_profile = qso_completion_profile.section ('-', 0, 0);
+      auto const qso_field_profile = qso_completion_profile.mid (qso_logging_profile.size ());
+      bool const qso_keep_call = qso_field_profile == "-keep" || qso_field_profile == "-keep-call";
+      bool const qso_keep_grid = qso_field_profile == "-keep" || qso_field_profile == "-keep-grid";
+      if (qso_completion_test
+          && (!QStringList {"automatic", "prompt", "disabled"}.contains (qso_logging_profile)
+              || !QStringList {"", "-keep", "-keep-call", "-keep-grid"}.contains (qso_field_profile)))
+        {
+          std::cerr << "--qso-completion-test requires automatic, prompt, or disabled, optionally suffixed with -keep, -keep-call, or -keep-grid" << std::endl;
+          return EXIT_FAILURE;
+        }
+      best_sp_test = parser.isSet (best_sp_test_option);
+      wait_features_test = parser.isSet (wait_features_test_option);
+      operating_band_test = parser.isSet (operating_band_test_option);
+      jt4_wav_test = parser.isSet (jt4_wav_test_option);
+      jt9_wav_test = parser.isSet (jt9_wav_test_option);
+      jt65_wav_test = parser.isSet (jt65_wav_test_option);
+      q65_wav_test = parser.isSet (q65_wav_test_option);
+      dub_wav_test = parser.isSet (dub_wav_test_option);
+      fst4_wav_test = parser.isSet (fst4_wav_test_option);
+      fst4w_wav_test = parser.isSet (fst4w_wav_test_option);
+      bool audio_speed_valid {false};
+      test_audio_speed = parser.value (test_audio_speed_option).toUInt (&audio_speed_valid);
+      if (!audio_speed_valid || test_audio_speed < 1 || test_audio_speed > 4
+          || (parser.isSet (test_audio_speed_option)
+              && !jtty_live_audio_test && !jtty_tx_loopback_test))
+        {
+          std::cerr << "--test-audio-speed requires a JTTY audio test and an integer from 1 through 4"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (live_audio_test != parser.isSet (live_audio_expected_option)
+          || live_audio_test != parser.isSet (live_audio_data_dir_option))
+        {
+          std::cerr << "--live-audio-test, --live-audio-expected, and "
+                       "--live-audio-data-dir must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      auto const ft8_stages = parser.value (live_audio_scheduling_option);
+      if (parser.isSet (live_audio_scheduling_option)
+          && (!live_audio_test || (ft8_stages != "2" && ft8_stages != "3")))
+        {
+          std::cerr << "--live-audio-ft8-stages requires --live-audio-test and 2 or 3"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (jtty_live_audio_test != parser.isSet (jtty_live_audio_expected_option))
+        {
+          std::cerr << "--jtty-live-audio-test and --jtty-live-audio-expected "
+                       "must be used together" << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (jt4_wav_test != parser.isSet (jt4_wav_expected_option)
+          || (jt4_wav_test && parser.value (jt4_wav_expected_option).trimmed ().isEmpty ()))
+        {
+          std::cerr << "--jt4-wav-test and a nonempty --jt4-wav-expected must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (jt9_wav_test != parser.isSet (jt9_wav_expected_option)
+          || (jt9_wav_test && parser.value (jt9_wav_expected_option).trimmed ().isEmpty ()))
+        {
+          std::cerr << "--jt9-wav-test and a nonempty --jt9-wav-expected must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (jt65_wav_test != parser.isSet (jt65_wav_expected_option)
+          || (jt65_wav_test && parser.value (jt65_wav_expected_option).trimmed ().isEmpty ()))
+        {
+          std::cerr << "--jt65-wav-test and a nonempty --jt65-wav-expected must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (q65_wav_test != parser.isSet (q65_wav_expected_option)
+          || (q65_wav_test && parser.value (q65_wav_expected_option).trimmed ().isEmpty ()))
+        {
+          std::cerr << "--q65-wav-test and a nonempty --q65-wav-expected must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (dub_wav_test != parser.isSet (dub_wav_expected_option)
+          || (dub_wav_test && parser.value (dub_wav_expected_option).trimmed ().isEmpty ()))
+        {
+          std::cerr << "--dub-wav-test and a nonempty --dub-wav-expected must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (fst4_wav_test != parser.isSet (fst4_wav_expected_option)
+          || (fst4_wav_test && parser.value (fst4_wav_expected_option).trimmed ().isEmpty ()))
+        {
+          std::cerr << "--fst4-wav-test and a nonempty --fst4-wav-expected must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (fst4w_wav_test != parser.isSet (fst4w_wav_expected_option)
+          || (fst4w_wav_test && parser.value (fst4w_wav_expected_option).trimmed ().isEmpty ()))
+        {
+          std::cerr << "--fst4w-wav-test and a nonempty --fst4w-wav-expected must be used together"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if ((startup_smoke_test ? 1 : 0) + (live_audio_test ? 1 : 0)
+          + (jtty_live_audio_test ? 1 : 0)
+          + (jtty_tx_loopback_test ? 1 : 0)
+          + (ft8_tx_loopback_test ? 1 : 0)
+          + (receive_handoff_test ? 1 : 0) + (qso_completion_test ? 1 : 0)
+          + (fox_hound_exchange_test ? 1 : 0)
+          + (jt4_wav_test ? 1 : 0) + (jt9_wav_test ? 1 : 0)
+          + (best_sp_test ? 1 : 0)
+          + (wait_features_test ? 1 : 0)
+          + (operating_band_test ? 1 : 0)
+          + (jt65_wav_test ? 1 : 0) + (q65_wav_test ? 1 : 0) + (dub_wav_test ? 1 : 0) + (fst4_wav_test ? 1 : 0)
+          + (fst4w_wav_test ? 1 : 0) > 1)
+        {
+          std::cerr << "Startup, audio, WAV, and receive-handoff tests are mutually exclusive"
+                    << std::endl;
+          return EXIT_FAILURE;
+        }
+      if (live_audio_test)
+        {
+          QDir const decoderDataDir {parser.value (live_audio_data_dir_option)};
+          QFileInfo const allCallsigns {
+            decoderDataDir.absoluteFilePath ("ALLCALL7.TXT")};
+          if (!allCallsigns.isFile () || !allCallsigns.isReadable ())
+            {
+              std::cerr << "--live-audio-data-dir does not contain a readable "
+                           "ALLCALL7.TXT"
+                        << std::endl;
+              return EXIT_FAILURE;
+            }
+        }
+      automated_test = startup_smoke_test || live_audio_test
+        || jtty_live_audio_test || jtty_tx_loopback_test || ft8_tx_loopback_test
+        || receive_handoff_test || qso_completion_test || fox_hound_exchange_test
+        || best_sp_test || wait_features_test || operating_band_test
+        || jt4_wav_test || jt9_wav_test || jt65_wav_test || q65_wav_test || dub_wav_test || fst4_wav_test || fst4w_wav_test;
+#else
+      automated_test = startup_smoke_test;
+#endif
+      auto const smoke_phase = [startup_smoke_test] (char const *phase) {
+        if (startup_smoke_test)
+          {
+            std::cerr << "WSJT-X startup smoke: " << phase << std::endl;
+          }
+      };
+      smoke_phase ("command line accepted");
+      QStandardPaths::setTestModeEnabled (parser.isSet (test_option) || automated_test);
+
+      // support for multiple instances running from a single installation
+      if (parser.isSet (rig_option) || parser.isSet (test_option) || automated_test)
+        {
+          auto temp_name = parser.value (rig_option);
+          if (!temp_name.isEmpty ())
+            {
+              if (temp_name.contains (QRegularExpression {R"([\\/,])"}))
+                {
+                  std::cerr << "Invalid rig name - \\ & / not allowed" << std::endl;
+                  parser.showHelp (-1);
+                }
+                
+              a.setApplicationName (a.applicationName () + " - " + temp_name);
+            }
+
+          if (parser.isSet (test_option) || automated_test)
+            {
+              a.setApplicationName (a.applicationName () + " - test");
+            }
+        }
+
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+      if (best_sp_test || wait_features_test || operating_band_test || qso_completion_test || fox_hound_exchange_test)
+        a.setApplicationName (a.applicationName () + (qso_completion_test ? " - QsoCompletion-"
+                              : fox_hound_exchange_test ? " - FoxHound-"
+                              : operating_band_test ? " - OperatingBand-"
+                              : wait_features_test ? " - WaitFeatures-" : " - BestSP-")
+                              + QUuid::createUuid ().toString (QUuid::WithoutBraces));
+      auto scripted_test_environment = best_sp_test || wait_features_test || operating_band_test
+        || qso_completion_test || fox_hound_exchange_test
+        ? std::make_unique<BestSPTestEnvironment> () : nullptr;
+#endif
+      // now we have the application name we can open the logging and settings
+      // before anything creates our settings file
+      auto const adopted = adopt_wsjtx_profile (a.applicationName ());
+      // dub39: the event log and its configuration lose their wsjtx_ names before they are opened
+      auto const renamed_logs = DubxFileNames::migrate_before_logging (
+        QDir {QStandardPaths::writableLocation (QStandardPaths::AppLocalDataLocation)},
+        QDir {QStandardPaths::writableLocation (QStandardPaths::ConfigLocation)});
+      WSJTXLogging lg;
+      LOG_INFO (program_title (revision ()) << " - Program startup");
+      if (!adopted.isEmpty ()) LOG_INFO (adopted);
+      // one line per file copied to its new name (or kept under its old one): at error level, so that the
+      // default filter of the event log (errors only) records these one-time events
+      for (auto const& line : renamed_logs)
+        {
+          LOG_ERROR (line);
+        }
+      process_bootstrap.finish ();
+      PerformanceTrace::milestone ("logging.ready");
+      PerformanceTrace::Phase process_prepare {"process.prepare"};
+      QString settings_file;
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+      std::unique_ptr<QTemporaryDir> qso_test_directory;
+      if (qso_completion_test || fox_hound_exchange_test)
+        {
+          qso_test_directory = std::make_unique<QTemporaryDir> (
+            QDir::tempPath () + "/wsjtx-qso-completion-XXXXXX");
+          if (!qso_test_directory->isValid ())
+            throw std::runtime_error {"Cannot create a temporary QSO test directory"};
+          settings_file = qso_test_directory->filePath ("settings.ini");
+        }
+#endif
+      MultiSettings multi_settings {parser.value (cfg_option), settings_file};
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+      if (best_sp_test || wait_features_test || operating_band_test)
+        {
+          auto const error = operating_band_test
+            ? OperatingBandApplicationTestController::prepareSettings (multi_settings.settings ())
+            : wait_features_test
+            ? WaitFeaturesApplicationTestController::prepareSettings (multi_settings.settings ())
+            : BestSPApplicationTestController::prepareSettings (multi_settings.settings ());
+          if (!error.isEmpty ()) throw std::runtime_error {error.toStdString ()};
+        }
+#endif
+
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+      if (fox_hound_exchange_test)
+        {
+          auto * settings = multi_settings.settings ();
+          auto const error = BestSPApplicationTestController::prepareSettings (settings);
+          if (!error.isEmpty ()) throw std::runtime_error {error.toStdString ()};
+          bool const fox = fox_hound_station == "fox";
+          settings->setValue ("Configuration/MyCall",
+            fox ? "K1ABC" : fox_hound_station == "compound" ? "PJ2/W1AW" : "W9XYZ");
+          settings->setValue ("Configuration/AutoLog", true);
+          settings->setValue ("Configuration/ContestingOnly", false);
+          settings->setValue ("Configuration/clear_DXcall", false);
+          settings->setValue ("Configuration/SpecialOpActivity", fox);
+          settings->setValue ("Configuration/SelectedActivity", static_cast<int> (
+            fox ? SpecialOperatingActivity::FOX : SpecialOperatingActivity::HOUND));
+          settings->setValue ("Configuration/SuperFox", false);
+          settings->setValue ("Common/Mode", "FT8");
+        }
+#endif
+
+      // load UI translations: before the instance lock, whose question to the operator (a
+      // second DUBX started with the same rig name) is then asked in the chosen language
+      auto language = parser.value (lang_option);
+      if (!parser.isSet (lang_option))
+        {
+          language = multi_settings.common_value ("UiLanguage").toString ();
+          if (!L10nLoader::available_languages ().contains (language)) language.clear ();
+        }
+      std::unique_ptr<L10nLoader> l10n {new L10nLoader {&a, locale, language}};
+
+      // find the temporary files path
+      QDir temp_dir {QStandardPaths::writableLocation (QStandardPaths::TempLocation)};
+      Q_ASSERT (temp_dir.exists ()); // sanity check
+
+      // disallow multiple instances with same instance key
+      auto const instance_lock_path = temp_dir.absoluteFilePath (a.applicationName () + ".lock");
+      QLockFile instance_lock {instance_lock_path};
+      instance_lock.setStaleLockTime (0);
+      while (!instance_lock.tryLock ())
+        {
+          if (QLockFile::LockFailedError == instance_lock.error ())
+            {
+              switch (query_lock_file_recovery (instance_lock, instance_lock_path))
+                {
+                case LockFileAction::RemoveLockFile:
+                  {
+                    auto const removal = remove_stale_lock_file (instance_lock, instance_lock_path);
+                    if (!removal.removed)
+                    {
+                      auto details = lock_file_details (instance_lock, instance_lock_path);
+                      if (!removal.error.isEmpty ())
+                        {
+                          details += '\n';
+                          details += removal.error;
+                        }
+                      MessageBox::warning_message (nullptr
+                                                   , a.translate ("main", "Unable to remove stale lock file")
+                                                   , a.translate ("main", "Close any running DUBX instance or remove the lock file manually after confirming DUBX is not running.")
+                                                   , details);
+                    }
+                  }
+                  break;
+
+                case LockFileAction::Retry:
+                  break;
+
+                case LockFileAction::Stop:
+                  throw std::runtime_error {a.translate ("main", "Multiple instances must have unique rig names").toStdString ()};
+                }
+            }
+          else
+            {
+              throw std::runtime_error {a.translate ("main", "Failed to access lock file").toStdString ()};
+            }
+        }
+
+      // Release the mapping before the instance lock, including on startup failure.
+      DecoderIpc::Session decoderSession;
+
+      // Create a unique writeable temporary directory in a suitable location
+      bool temp_ok {false};
+      QString unique_directory {ExceptionCatchingApplication::applicationName ()};
+      do
+        {
+          if (!temp_dir.mkpath (unique_directory)
+              || !temp_dir.cd (unique_directory))
+            {
+              MessageBox::critical_message (nullptr,
+                                            a.translate ("main", "Failed to create a temporary directory"),
+                                            a.translate ("main", "Path: \"%1\"").arg (temp_dir.absolutePath ()));
+              throw std::runtime_error {"Failed to create a temporary directory"};
+            }
+          if (!temp_dir.isReadable () || !(temp_ok = QTemporaryFile {temp_dir.absoluteFilePath ("test")}.open ()))
+            {
+              auto button =  MessageBox::critical_message (nullptr,
+                                                           a.translate ("main", "Failed to create a usable temporary directory"),
+                                                           a.translate ("main", "Another application may be locking the directory"),
+                                                           a.translate ("main", "Path: \"%1\"").arg (temp_dir.absolutePath ()),
+                                                           MessageBox::Retry | MessageBox::Cancel);
+              if (MessageBox::Cancel == button)
+                {
+                  throw std::runtime_error {"Failed to create a usable temporary directory"};
+                }
+              temp_dir.cdUp ();  // revert to parent as this one is no good
+            }
+        }
+      while (!temp_ok);
+
+      SplashScreen splash;
+      {
+        // change this key if you want to force a new splash screen
+        // for a new version, the user will be able to re-disable it
+        // if they wish
+        QString splash_flag_name {"Splash_v1.7"};
+#if defined(WSJT_TSAN_TEST_PROFILE)
+        // GCC TSan cannot track Qt's instrumented SVG setjmp/longjmp rasterizer.
+        auto const skip_splash = automated_test;
+#else
+        auto const skip_splash = true;      // DUBX: no welcome window at start-up
+#endif
+        if (!skip_splash
+            && multi_settings.common_value (splash_flag_name, true).toBool ())
+          {
+            QObject::connect (&splash, &SplashScreen::disabled, [&, splash_flag_name] {
+                multi_settings.set_common_value (splash_flag_name, false);
+                splash.close ();
+              });
+            splash.show ();
+            a.processEvents ();
+          }
+      }
+
+      // create writeable data directory if not already there
+      auto writeable_data_dir = QDir {QStandardPaths::writableLocation (QStandardPaths::DataLocation)};
+      if (!writeable_data_dir.mkpath ("."))
+        {
+          MessageBox::critical_message (nullptr, a.translate ("main", "Failed to create data directory"),
+                                        a.translate ("main", "path: \"%1\"").arg (writeable_data_dir.absolutePath ()));
+          throw std::runtime_error {"Failed to create data directory"};
+        }
+      // dub39: the logbook and the FFT plans lose their wsjtx_ names; this instance holds its
+      // lock, and nothing has opened them yet
+      for (auto const& line : DubxFileNames::migrate_data (
+             writeable_data_dir,
+             settings_file.isEmpty ()
+             ? QDir {QStandardPaths::writableLocation (QStandardPaths::ConfigLocation)}
+                 .absoluteFilePath (a.applicationName () + ".ini")
+             : settings_file))
+        {
+          LOG_ERROR (line);
+        }
+
+      // set up SQLite database
+      if (!QSqlDatabase::drivers ().contains ("QSQLITE"))
+        {
+          throw std::runtime_error {"Failed to find SQLite Qt driver"};
+        }
+      auto db = QSqlDatabase::addDatabase ("QSQLITE");
+      db.setDatabaseName (writeable_data_dir.absoluteFilePath ("db.sqlite"));
+      if (!db.open ())
+        {
+          throw std::runtime_error {("Database Error: " + db.lastError ().text ()).toStdString ()};
+        }
+      smoke_phase ("SQLite opened");
+      // better performance traded for a risk of d/b corruption
+      // on system crash or application crash
+      // db.exec ("PRAGMA synchronous=OFF"); // system crash risk
+      // db.exec ("PRAGMA journal_mode=MEMORY"); // application crash risk
+      db.exec ("PRAGMA locking_mode=EXCLUSIVE");
+      process_prepare.finish ();
+
+      int result;
+      bool startup_smoke_ready {false};
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+      bool qso_completion_succeeded {false};
+      bool fox_hound_exchange_succeeded {false};
+#endif
+      auto const prerelease_expiration = QDateTime::fromSecsSinceEpoch (WSJT_PRERELEASE_EXPIRY, Qt::UTC);
+      // DUBX: the time limit of the WSJT-X pre-release this build is based on is switched
+      // off (owner's decision, 2026-11-15); the check below never runs.
+      bool prerelease_notice_pending = false;
+      auto const original_style_sheet = a.styleSheet ();
+      auto const original_font = a.font ();
+      auto const apply_application_appearance = [&] {
+        auto font = original_font;
+        if (!font.fromString (multi_settings.settings ()->value (
+                              "Configuration/Font", original_font.toString ()).toString ()))
+          {
+            font = original_font;
+          }
+
+        auto const dark_style = multi_settings.settings ()->value (
+          "Common/DarkStyle", false).toBool ();
+        QString dark_style_sheet;
+        if (dark_style)
+          {
+            QFile file {":qdarkstyle/style.qss"};
+            if (file.open (QFile::ReadOnly | QFile::Text))
+              {
+                dark_style_sheet = QTextStream {&file}.readAll ();
+              }
+          }
+
+        auto const look = DubxTheme::lookFromString (multi_settings.settings ()->value (
+          "Common/" + DubxTheme::lookKey (), "dark").toString ());
+        DubxTheme::setAnimations (multi_settings.settings ()->value (
+          "Common/" + DubxTheme::animationsKey (), true).toBool ());
+        DubxTheme::install (a, look, font);
+        DubxDialogFit::install (a);     // dialogs fit the screen in every look
+        auto style_sheet = main_window_style_sheet (
+          original_style_sheet, dark_style_sheet, dark_style, font);
+        if (DubxTheme::modern ())
+          {
+            style_sheet = main_window_style_sheet (
+              original_style_sheet + '\n' + DubxTheme::modernStyleSheet (font), {}, false, font);
+          }
+        if (a.font () != font) a.setFont (font);
+        if (a.styleSheet () != style_sheet) a.setStyleSheet (style_sheet);
+      };
+      do
+        {
+          PerformanceTrace::Phase runtime_prepare {"runtime.prepare"};
+          // a language picked in the Language menu applies to the next main window (WS 3.2.1);
+          // --language wins
+          if (!parser.isSet (lang_option))
+            {
+              auto picked = multi_settings.common_value ("UiLanguage").toString ();
+              if (!L10nLoader::available_languages ().contains (picked)) picked.clear ();
+              if (picked != language)
+                {
+                  language = picked;
+                  l10n.reset ();          // the old translators out before the new ones go in
+                  l10n.reset (new L10nLoader {&a, locale, language});
+                }
+            }
+          // dump settings
+          auto sys_lg = sys::get ();
+          if (auto rec = sys_lg.open_record
+              (
+               boost::log::keywords::severity = boost::log::trivial::trace)
+              )
+            {
+              boost::log::record_ostream strm (rec);
+              strm << "++++++++++++++++++++++++++++ Settings ++++++++++++++++++++++++++++\n";
+              for (auto const& key: multi_settings.settings ()->allKeys ())
+                {
+                  if (!key.contains (QRegularExpression {"^MultiSettings/[^/]*/"}))
+                    {
+                      auto const& value = multi_settings.settings ()->value (key);
+                      if (value.canConvert<QVariantList> ())
+                        {
+                          auto const sequence = value.value<QSequentialIterable> ();
+                          strm << key << ":\n";
+                          for (auto const& item: sequence)
+                            {
+                              strm << "\t";
+                              safe_stream_QVariant (strm, item);
+                              strm << '\n';
+                            }
+                        }
+                      else
+                        {
+                          strm << key << ": ";
+                          safe_stream_QVariant (strm, value);
+                          strm << '\n';
+                        }
+                    }
+                }
+              strm << "---------------------------- Settings ----------------------------\n";
+              strm.flush ();
+              sys_lg.push_record (boost::move (rec));
+            }
+
+          auto const sessionStatus = decoderSession.open (DecoderIpc::memoryName (instance_lock_path),
+                                                        instance_lock_path + QStringLiteral (".decoder"));
+          if (DecoderIpc::Status::Ok != sessionStatus)
+            {
+              std::cerr << "WSJT-X startup: " << decoderSession.errorString ().toStdString ()
+                        << std::endl;
+              if (!automated_test)
+                {
+                  splash.hide ();
+                  MessageBox::critical_message (
+                    nullptr, a.translate ("main", "Shared memory error"),
+                    decoderSession.errorString ());
+                }
+              throw std::runtime_error {"Decoder session error"};
+            }
+          LOG_INFO ("shmem size: " << decoderSession.size ());
+
+          unsigned downSampleFactor;
+          {
+            SettingsGroup {multi_settings.settings (), "Tune"};
+
+            // deal with Windows Vista and earlier input audio rate
+            // converter problems
+            downSampleFactor = multi_settings.settings()->value(
+                "Audio/DisableInputResampling",
+#if defined (Q_OS_WIN)
+                                                                  // default to true for
+                (QOperatingSystemVersion::current() <
+                 QOperatingSystemVersion(QOperatingSystemVersion::Windows, 6))
+                    ? true
+                    : false
+#else
+                                                                  false
+#endif
+                                                                  ).toBool () ? 1u : 4u;
+
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+            if (live_audio_test)
+              {
+                BWFFile fixture {QAudioFormat {}, parser.value (live_audio_test_option)};
+                if (fixture.open (BWFFile::ReadOnly))
+                  {
+                    downSampleFactor = fixture.format ().sampleRate () == 48000
+                      ? 4u : 1u;
+                  }
+              }
+            if (jtty_live_audio_test)
+              {
+                BWFFile fixture {QAudioFormat {},
+                                 parser.value (jtty_live_audio_test_option)};
+                if (fixture.open (BWFFile::ReadOnly))
+                  {
+                    downSampleFactor = fixture.format ().sampleRate () == 48000
+                      ? 4u : 1u;
+                  }
+              }
+            if (receive_handoff_test || qso_completion_test) downSampleFactor = 1u;
+#endif
+
+          }
+
+          QDir::setCurrent(qApp->applicationDirPath()); //This helps to find the SF executables
+          runtime_prepare.finish ();
+
+          apply_application_appearance ();
+
+          // run the application UI
+          smoke_phase ("constructing MainWindow");
+          PerformanceTrace::Phase main_window_construct {"mainwindow.construct"};
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+          FixtureAudioInput * fixture_input {nullptr};
+          FixtureSoundOutput * fixture_output {nullptr};
+          std::unique_ptr<AudioInputSource> audio_input;
+          std::unique_ptr<AudioOutputSink> sound_output;
+          std::unique_ptr<DecoderBackend> decoder_backend;
+          DecoderBackend * scripted_test_backend {nullptr};
+          if (best_sp_test || wait_features_test || operating_band_test || fox_hound_exchange_test)
+            {
+              audio_input = makeBestSPTestAudioInput ();
+              sound_output = makeBestSPTestAudioOutput ();
+              decoder_backend = makeBestSPTestBackend ();
+              scripted_test_backend = decoder_backend.get ();
+            }
+          if (live_audio_test || jtty_live_audio_test || receive_handoff_test || qso_completion_test)
+            {
+              std::unique_ptr<FixtureAudioInput> fixture {
+                new FixtureAudioInput {
+                  (receive_handoff_test || qso_completion_test) ? QString {}
+                    : parser.value (live_audio_test
+                                    ? live_audio_test_option
+                                    : jtty_live_audio_test_option),
+                  (receive_handoff_test || qso_completion_test) ? FixtureAudioInput::Profile::ReceiveHandoff
+                    : (live_audio_test ? FixtureAudioInput::Profile::Ft8
+                                       : FixtureAudioInput::Profile::Jtty),
+                  test_audio_speed}};
+              fixture_input = fixture.get ();
+              audio_input = std::move (fixture);
+            }
+          if (jtty_tx_loopback_test || ft8_tx_loopback_test || qso_completion_test)
+            {
+              std::unique_ptr<FixtureSoundOutput> fixture {
+                new FixtureSoundOutput {
+                  qso_completion_test ? temp_dir.absoluteFilePath ("qso-completion.wav")
+                    : parser.value (jtty_tx_loopback_test
+                                ? jtty_tx_loopback_test_option
+                                : ft8_tx_loopback_test_option),
+                  ft8_tx_loopback_test
+                    ? FixtureSoundOutput::Profile::Ft8Period
+                    : FixtureSoundOutput::Profile::JttyStrict,
+                  test_audio_speed}};
+              fixture_output = fixture.get ();
+              sound_output = std::move (fixture);
+            }
+#else
+          std::unique_ptr<AudioInputSource> audio_input;
+#endif
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+          if (qso_completion_test)
+            {
+              auto * settings = multi_settings.settings ();
+              settings->setValue ("Configuration/MyCall", "K1ABC");
+              settings->setValue ("Configuration/MyGrid", "FN42");
+              settings->setValue ("Configuration/RepeatTx", true);
+              settings->setValue ("Configuration/AutoLog", qso_logging_profile == "automatic");
+              settings->setValue ("Configuration/PromptToLog", qso_logging_profile == "prompt");
+              settings->setValue ("Configuration/ContestingOnly", false);
+              settings->setValue ("Configuration/clear_DXcall", !qso_keep_call);
+              settings->setValue ("Configuration/clear_DXgrid", !qso_keep_grid);
+            }
+#endif
+          MainWindow w(temp_dir, &multi_settings, decoderSession, downSampleFactor, &splash, env,
+                       automated_test, original_style_sheet, std::move (audio_input),
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+                       std::move (sound_output),
+#else
+                       {},
+#endif
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+                       live_audio_test ? parser.value (live_audio_data_dir_option) : QString {}
+#else
+                       QString {}
+#endif
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+                       , std::move (decoder_backend)
+#endif
+                       );
+          main_window_construct.finish ();
+          smoke_phase ("MainWindow constructed");
+#ifdef Q_OS_WIN
+          quint16 mmtty_port = 0;
+          if (parser.isSet(n1mm_tcp_port_option)) {
+              mmtty_port = parser.value(n1mm_tcp_port_option).toUShort();
+          }
+          
+          if (mmtty_port > 0) {
+              LOG_INFO("Starting JTTY/N1MM Logger interface on port: " << mmtty_port);
+              w.initMMTTY(mmtty_port);
+          } else {
+              LOG_INFO("JTTY/N1MM Logger interface not enabled (no port or matching rig name provided).");
+          }
+#endif
+          if (parser.isSet(mode_option)) {
+              bool lock_mode = parser.isSet(n1mm_tcp_port_option);
+              w.set_mode_from_command_line(parser.value(mode_option), lock_mode);
+          }
+
+          w.show();
+          PerformanceTrace::milestone ("ui.show_returned");
+          smoke_phase ("MainWindow shown");
+          if (prerelease_notice_pending)
+            {
+              prerelease_notice_pending = false;
+              QTimer::singleShot (0, &w, [&w, automated_test, prerelease_expiration] {
+                // DUBX: no pop-up at every start.  The time limit of the WSJT-X
+                // pre-release this build is based on is shown in the status bar,
+                // and explained in a message only when it has actually run out.
+                auto const expiration_date = QLocale::c ().toString (
+                  prerelease_expiration.date (), "MMMM d, yyyy");
+                if (!automated_test && QDateTime::currentDateTimeUtc () >= prerelease_expiration)
+                  {
+                    MessageBox::critical_message (
+                      &w,
+                      "This build is based on a pre-release version of WSJT-X " + version (false) + "\n"
+                      "which by design is nonfunctional after " + expiration_date + ".");
+                    w.close ();
+                  }
+                else if (!automated_test)
+                  {
+                    w.statusBar ()->showMessage (
+                      "Based on a pre-release of WSJT-X " + version (false)
+                      + ": this build stops working after " + expiration_date, 30000);
+                  }
+              });
+            }
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+          std::unique_ptr<LiveAudioTestController> live_audio_controller;
+          std::unique_ptr<ReceiveHandoffTestController> receive_handoff_controller;
+          std::unique_ptr<WavDecodeTestController> wav_decode_controller;
+          std::unique_ptr<JttyTxLoopbackTestController> jtty_tx_controller;
+          std::unique_ptr<Ft8TxLoopbackTestController> ft8_tx_controller;
+          std::unique_ptr<BestSPApplicationTestController> best_sp_controller;
+          std::unique_ptr<WaitFeaturesApplicationTestController> wait_features_controller;
+          std::unique_ptr<OperatingBandApplicationTestController> operating_band_controller;
+          if (best_sp_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              best_sp_controller.reset (new BestSPApplicationTestController {&w, scripted_test_backend});
+              auto * controller = best_sp_controller.get ();
+              QTimer::singleShot (0, controller, [controller] {controller->begin ();});
+            }
+          if (wait_features_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              wait_features_controller.reset (new WaitFeaturesApplicationTestController {&w, scripted_test_backend});
+              auto * controller = wait_features_controller.get ();
+              QTimer::singleShot (0, controller, [controller] {controller->begin ();});
+            }
+          if (operating_band_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              operating_band_controller.reset (new OperatingBandApplicationTestController {&w, scripted_test_backend});
+              auto * controller = operating_band_controller.get ();
+              QTimer::singleShot (0, controller, [controller] {controller->begin ();});
+            }
+          if (live_audio_test || jtty_live_audio_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              live_audio_controller.reset (new LiveAudioTestController {
+                &w, fixture_input,
+                parser.value (live_audio_test
+                              ? live_audio_expected_option
+                              : jtty_live_audio_expected_option),
+                !live_audio_test ? LiveAudioTestController::Mode::Jtty
+                  : ft8_stages == "2" ? LiveAudioTestController::Mode::Ft8TwoStage
+                  : ft8_stages == "3" ? LiveAudioTestController::Mode::Ft8ThreeStage
+                  : LiveAudioTestController::Mode::Ft8});
+              auto * controller = live_audio_controller.get ();
+              QTimer::singleShot (0, live_audio_controller.get (),
+                                  [controller] {
+                                    controller->begin ();
+                                  });
+            }
+          if (jt4_wav_test || jt9_wav_test || jt65_wav_test || q65_wav_test || dub_wav_test || fst4_wav_test || fst4w_wav_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              wav_decode_controller.reset (new WavDecodeTestController {
+                &w, parser.value (jt4_wav_test ? jt4_wav_test_option
+                                  : jt9_wav_test ? jt9_wav_test_option
+                                  : jt65_wav_test ? jt65_wav_test_option
+                                  : q65_wav_test ? q65_wav_test_option
+                                  : dub_wav_test ? dub_wav_test_option
+                                  : fst4_wav_test ? fst4_wav_test_option : fst4w_wav_test_option),
+                parser.value (jt4_wav_test ? jt4_wav_expected_option
+                              : jt9_wav_test ? jt9_wav_expected_option
+                              : jt65_wav_test ? jt65_wav_expected_option
+                              : q65_wav_test ? q65_wav_expected_option
+                              : dub_wav_test ? dub_wav_expected_option
+                              : fst4_wav_test ? fst4_wav_expected_option : fst4w_wav_expected_option),
+                jt4_wav_test ? WavDecodeTestController::Mode::Jt4
+                  : jt9_wav_test ? WavDecodeTestController::Mode::Jt9
+                  : jt65_wav_test ? WavDecodeTestController::Mode::Jt65
+                                 : q65_wav_test ? WavDecodeTestController::Mode::Q65
+                                 : dub_wav_test ? WavDecodeTestController::Mode::Dub
+                  : fst4_wav_test ? WavDecodeTestController::Mode::Fst4
+                                 : WavDecodeTestController::Mode::Fst4w});
+              auto * controller = wav_decode_controller.get ();
+              QTimer::singleShot (0, controller, [controller] { controller->begin (); });
+            }
+          if (receive_handoff_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              receive_handoff_controller.reset (new ReceiveHandoffTestController {
+                &w, fixture_input});
+              auto * controller = receive_handoff_controller.get ();
+              QTimer::singleShot (0, controller, [controller] { controller->begin (); });
+            }
+          if (qso_completion_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              QTimer::singleShot (0, &w, [&a, &w, &qso_completion_succeeded, qso_completion_profile] {
+                auto const error = w.checkQsoCompletionTest (qso_completion_profile);
+                qso_completion_succeeded = error.isEmpty ();
+                std::cerr << "WSJT-X QSO completion test "
+                          << (error.isEmpty () ? "passed" : "failed: ")
+                          << error.toStdString () << std::endl;
+                w.close ();
+                a.exit (qso_completion_succeeded ? EXIT_SUCCESS : EXIT_FAILURE);
+              });
+            }
+          if (fox_hound_exchange_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              QTimer::singleShot (0, &w, [&a, &w, &fox_hound_exchange_succeeded, fox_hound_station] {
+                auto const error = w.checkFoxHoundExchangeTest (fox_hound_station);
+                fox_hound_exchange_succeeded = error.isEmpty ();
+                std::cerr << "Classic Fox/Hound " << fox_hound_station.toStdString ()
+                          << (error.isEmpty () ? " passed" : " failed: ")
+                          << error.toStdString () << std::endl;
+                w.close ();
+                a.exit (fox_hound_exchange_succeeded ? EXIT_SUCCESS : EXIT_FAILURE);
+              });
+            }
+          if (jtty_tx_loopback_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              jtty_tx_controller.reset (new JttyTxLoopbackTestController {
+                &w, fixture_output,
+                parser.value (jtty_tx_loopback_test_option)});
+              auto * controller = jtty_tx_controller.get ();
+              QTimer::singleShot (0, jtty_tx_controller.get (),
+                                  [controller] {
+                                    controller->begin ();
+                                  });
+            }
+          if (ft8_tx_loopback_test)
+            {
+              a.setQuitOnLastWindowClosed (false);
+              ft8_tx_controller.reset (new Ft8TxLoopbackTestController {
+                &w, fixture_output,
+                parser.value (ft8_tx_loopback_test_option)});
+              auto * controller = ft8_tx_controller.get ();
+              QTimer::singleShot (0, ft8_tx_controller.get (),
+                                  [controller] {
+                                    controller->begin ();
+                                  });
+            }
+#endif
+          if (startup_smoke_test)
+            {
+              QString expectedMmttyMode;
+              if (parser.isSet (n1mm_tcp_port_option))
+                {
+                  expectedMmttyMode = parser.isSet (mode_option)
+                    ? parser.value (mode_option).toUpper () : QStringLiteral ("JTTY");
+                  if (!parser.isSet (mode_option)) w.set_mode_from_command_line ("FT8");
+                }
+              QTimer::singleShot (1000, &w, [&a, &w, &smoke_phase, &startup_smoke_ready, expectedMmttyMode] {
+                smoke_phase ("event loop reached");
+                if (auto *modal = QApplication::activeModalWidget ())
+                  {
+                    report_unexpected_modal (*modal);
+                    modal->close ();
+                    w.close ();
+                    a.exit (EXIT_FAILURE);
+                    return;
+                  }
+                if (!expectedMmttyMode.isEmpty ())
+                  {
+                    auto * action = w.findChild<QAction *> ("action" + expectedMmttyMode);
+                    if (!QMetaObject::invokeMethod (&w, "switchToJttyAfterMmttyStartup", Qt::DirectConnection))
+                      {
+                        std::cerr << "WSJT-X startup smoke: MMTTY startup callback was not found" << std::endl;
+                        w.close ();
+                        a.exit (EXIT_FAILURE);
+                        return;
+                      }
+                    if (!action || !action->isChecked ())
+                      {
+                        std::cerr << "WSJT-X startup smoke: MMTTY startup did not preserve/select "
+                                  << expectedMmttyMode.toStdString () << std::endl;
+                        w.close ();
+                        a.exit (EXIT_FAILURE);
+                        return;
+                      }
+                    smoke_phase ("MMTTY startup mode verified");
+                  }
+                if (w.close ())
+                  {
+                    smoke_phase ("close accepted");
+                    startup_smoke_ready = true;
+                    a.quit ();
+                  }
+                else
+                  {
+                    std::cerr << "WSJT-X startup smoke: main window rejected close" << std::endl;
+                    a.exit (EXIT_FAILURE);
+                  }
+              });
+            }
+          splash.raise ();
+          QObject::connect (&a, SIGNAL (lastWindowClosed()), &a, SLOT (quit()));
+          result = a.exec();
+          PerformanceTrace::milestone ("event_loop.exit");
+          if (startup_smoke_test && !startup_smoke_ready)
+            {
+              std::cerr << "WSJT-X startup smoke: application exited before readiness" << std::endl;
+              result = EXIT_FAILURE;
+            }
+#ifdef WSJT_ENABLE_LIVE_AUDIO_TEST
+          if (qso_completion_test && !qso_completion_succeeded) result = EXIT_FAILURE;
+          if (fox_hound_exchange_test && !fox_hound_exchange_succeeded) result = EXIT_FAILURE;
+          if ((live_audio_test || jtty_live_audio_test)
+              && (!live_audio_controller || !live_audio_controller->succeeded ()))
+            {
+              result = EXIT_FAILURE;
+            }
+          if (jtty_tx_loopback_test
+              && (!jtty_tx_controller || !jtty_tx_controller->succeeded ()))
+            {
+              result = EXIT_FAILURE;
+            }
+          if (ft8_tx_loopback_test
+              && (!ft8_tx_controller || !ft8_tx_controller->succeeded ()))
+            {
+              result = EXIT_FAILURE;
+            }
+          if ((jt4_wav_test || jt9_wav_test || jt65_wav_test || q65_wav_test || dub_wav_test || fst4_wav_test || fst4w_wav_test)
+              && (!wav_decode_controller || !wav_decode_controller->succeeded ()))
+            {
+              result = EXIT_FAILURE;
+            }
+          if (receive_handoff_test
+              && (!receive_handoff_controller
+                  || !receive_handoff_controller->succeeded ()))
+            {
+              result = EXIT_FAILURE;
+            }
+          if (best_sp_test && (!best_sp_controller || !best_sp_controller->succeeded ()))
+            result = EXIT_FAILURE;
+          if (wait_features_test && (!wait_features_controller || !wait_features_controller->succeeded ()))
+            result = EXIT_FAILURE;
+          if (operating_band_test && (!operating_band_controller || !operating_band_controller->succeeded ()))
+            result = EXIT_FAILURE;
+#endif
+
+        }
+      while (!multi_settings.exit () && !result && !automated_test);
+
+      // clean up lazily initialized resources
+      jtty_release_fft_resources ();
+      {
+        int nfft {-1};
+        int ndim {1};
+        int isign {1};
+        int iform {1};
+        // free FFT plan resources
+        four2a_ (nullptr, &nfft, &ndim, &isign, &iform, 0);
+      }
+      fftwf_forget_wisdom ();
+      fftwf_cleanup ();
+
+      temp_dir.removeRecursively (); // clean up temp files
+      if (startup_smoke_test && !result)
+        {
+          smoke_phase ("cleanup complete");
+          std::cout << "WSJT-X startup smoke test passed" << std::endl;
+        }
+      return result;
+    }
+  catch (std::exception const& e)
+    {
+      if (!automated_test)
+        {
+          MessageBox::critical_message (nullptr, QCoreApplication::translate ("main", "Fatal error"), e.what ());
+        }
+      std::cerr << "Error: " << e.what () << '\n';
+    }
+  catch (...)
+    {
+      if (!automated_test)
+        {
+          MessageBox::critical_message (nullptr, QCoreApplication::translate ("main", "Unexpected fatal error"));
+        }
+      std::cerr << "Unexpected fatal error\n";
+      throw;			// hoping the runtime might tell us more about the exception
+    }
+  return -1;
+}

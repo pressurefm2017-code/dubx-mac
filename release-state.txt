@@ -1,0 +1,5 @@
+version=3.3.0
+channel=BETA
+prerelease=11
+revision=d3603460ce6b92aa5e7c4968caf6ab897572f129
+windows_signing=unsigned

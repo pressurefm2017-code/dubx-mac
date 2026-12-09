@@ -1,0 +1,6 @@
+Example DUBX Logging Configuration Files
+========================================
+
+Here you  will find  some typical logging configuration files.  Pick a
+suitable one, copy it to the DUBX log files directory and name it
+dubx_log_config.ini.

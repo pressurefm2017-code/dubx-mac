@@ -1,0 +1,28 @@
+DUBX by EA8DUB
+==============
+
+DUBX is a modified version of WSJT-X 3.3.0-beta11 (https://wsjtx.github.io/wsjtx/),
+changed by EA8DUB in November 2026.  It is distributed under the same licence as
+WSJT-X, the GNU General Public License version 3 (see COPYING).
+
+What was changed:
+  - a new weak-signal mode for EME, "DUB" (see DUB-README.md), in the main
+    program, in the jt9 decoder and in the wideband receiver;
+  - the wideband receiver (a modified QMAP, shipped here as "DUBX Wideband",
+    executable qmap.exe) decodes Q65 and DUB at the same time and can take
+    its I/Q input from a TCI server as well as from Linrad-style UDP;
+  - the Active Stations window lists stations of both modes and can show the
+    full message history of each QSO;
+  - informational pop-up windows are shown in the status bar instead, the
+    start-up welcome window and the pre-release time limit are switched off.
+The existing modes, including Q65, are unchanged.
+
+DUBX is not WSJT-X, QMAP or MAP65 and is not supported by the WSJT Development
+Group.  WSJT-X, QMAP and MAP65 are trademarks of their owners (see TRADEMARK.md).
+Please do not send questions about DUBX to the WSJT-X authors or mailing lists.
+
+Audio input of the wideband programs (qmap.exe, map65.exe) goes through PortAudio
+19.7.0 (MIT licence, http://www.portaudio.com).  In the Windows installer that
+library is built with ASIO support from the Steinberg ASIO SDK 2.3.4, used under
+its GPL version 3 option.  ASIO is a trademark and software of Steinberg Media
+Technologies GmbH.

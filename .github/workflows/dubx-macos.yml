@@ -1,0 +1,362 @@
+name: DUBX macOS package
+
+# Builds DUBX for macOS and makes ONE installer package (.pkg).
+# Each architecture is built on its own GitHub macOS runner; the last job puts
+# the built app(s) into a single package that installs the right one.
+# Derived from the macOS build of the upstream source (GPL-3.0); the build
+# scripts in .github/scripts are used as they are.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "DUBX version (package name)"
+        required: false
+        type: string
+        default: "3.3.0-dub39"
+      arches:
+        description: "Architectures to build"
+        required: false
+        type: choice
+        options:
+          - arm64
+          - x86_64
+          - both
+        default: arm64
+      hamlib_branch:
+        description: "Hamlib release to build"
+        required: false
+        type: string
+        default: "4.7.2"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          case "${{ inputs.arches }}" in
+            arm64)  echo 'matrix=["arm64"]' >> "$GITHUB_OUTPUT" ;;
+            x86_64) echo 'matrix=["x86_64"]' >> "$GITHUB_OUTPUT" ;;
+            *)      echo 'matrix=["arm64","x86_64"]' >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 360
+    env:
+      ARCH: ${{ matrix.arch }}
+      RUNNER: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+      DEPLOYMENT_TARGET: ${{ matrix.arch == 'x86_64' && '10.13' || '11.0' }}
+      VERSION: ${{ inputs.version }}
+      HAMLIB_BRANCH: ${{ inputs.hamlib_branch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make build scripts executable
+        run: chmod +x .github/scripts/*.sh
+
+      - name: Set Homebrew prefix
+        run: echo "HOMEBREW_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
+
+      - name: Install build tools
+        run: brew install cmake autoconf automake libtool ccache pkg-config || true
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: dubx-ccache-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: dubx-ccache-${{ matrix.arch }}-
+
+      - name: Configure ccache
+        run: |
+          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          mkdir -p .ccache
+
+      # ---------- Qt 5 (built from source for the deployment target) ----------
+      - name: Compute Qt cache key
+        id: qt-key
+        run: |
+          .github/scripts/macos-qt-cache-key.sh \
+            --arch "${ARCH}" --runner "${RUNNER}" \
+            --deployment-target "${DEPLOYMENT_TARGET}" --github-output
+
+      - name: Restore Qt cache
+        id: qt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: qt-prefix
+          key: ${{ steps.qt-key.outputs.key }}
+
+      - name: Build Qt
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        run: |
+          .github/scripts/build-qt-macos.sh \
+            --arch "${ARCH}" --deployment-target "${DEPLOYMENT_TARGET}" \
+            --prefix "${GITHUB_WORKSPACE}/qt-prefix"
+
+      - name: Save Qt cache
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: qt-prefix
+          key: ${{ steps.qt-key.outputs.key }}
+
+      # ---------- gfortran ----------
+      - name: Install gfortran (Apple silicon)
+        id: fc-arm
+        if: matrix.arch == 'arm64'
+        run: |
+          .github/scripts/install-r-macos-gfortran.sh \
+            --target "${DEPLOYMENT_TARGET}" --arch "${ARCH}" \
+            --work-dir "${RUNNER_TEMP}/r-macos-gfortran" \
+            --prefix "${GITHUB_WORKSPACE}/gfortran-prefix" --github-output
+
+      - name: Install gfortran (Intel)
+        id: fc-intel
+        if: matrix.arch == 'x86_64'
+        run: |
+          .github/scripts/install-xpack-gfortran-macos.sh \
+            --target "${DEPLOYMENT_TARGET}" --arch "${ARCH}" \
+            --work-dir "${RUNNER_TEMP}/xpack-gfortran" \
+            --prefix "${GITHUB_WORKSPACE}/gfortran-prefix" --github-output
+
+      - name: Select gfortran
+        id: fc
+        run: |
+          if [ "${ARCH}" = "x86_64" ]; then
+            cat >> "$GITHUB_OUTPUT" <<EOF
+          path=${{ steps.fc-intel.outputs.path }}
+          prefix=${{ steps.fc-intel.outputs.prefix }}
+          original_prefix=${{ steps.fc-intel.outputs.original_prefix }}
+          runtime_lib_dir=${{ steps.fc-intel.outputs.runtime_lib_dir }}
+          libgomp=${{ steps.fc-intel.outputs.libgomp }}
+          fortran_runtime_flags=${{ steps.fc-intel.outputs.fortran_runtime_flags }}
+          runtime_link_flags=${{ steps.fc-intel.outputs.runtime_link_flags }}
+          EOF
+          else
+            cat >> "$GITHUB_OUTPUT" <<EOF
+          path=${{ steps.fc-arm.outputs.path }}
+          prefix=${{ steps.fc-arm.outputs.prefix }}
+          original_prefix=${{ steps.fc-arm.outputs.original_prefix }}
+          runtime_lib_dir=${{ steps.fc-arm.outputs.runtime_lib_dir }}
+          libgomp=${{ steps.fc-arm.outputs.libgomp }}
+          fortran_runtime_flags=${{ steps.fc-arm.outputs.fortran_runtime_flags }}
+          runtime_link_flags=${{ steps.fc-arm.outputs.runtime_link_flags }}
+          EOF
+          fi
+          sed -i '' 's/^ *//' "$GITHUB_OUTPUT"
+
+      # ---------- native libraries ----------
+      - name: Restore libraries cache
+        id: libs-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            libusb-prefix
+            portaudio-prefix
+            fftw-prefix
+            boost-static-prefix
+            hamlib-prefix
+          key: dubx-libs-${{ matrix.arch }}-${{ env.DEPLOYMENT_TARGET }}-hamlib${{ inputs.hamlib_branch }}-${{ hashFiles('.github/scripts/build-libusb-macos.sh', '.github/scripts/build-portaudio-macos.sh', '.github/scripts/build-fftw-macos.sh', '.github/scripts/fftw-version.sh', '.github/scripts/build-boost-macos.sh', '.github/scripts/boost-version.sh', '.github/scripts/boost-log-queue.patch', '.github/scripts/build-hamlib-macos.sh') }}
+
+      - name: Select FFTW and Boost versions
+        run: |
+          . .github/scripts/fftw-version.sh
+          echo "FFTW_VERSION=${FFTW_VERSION}" >> "$GITHUB_ENV"
+          . .github/scripts/boost-version.sh
+          echo "BOOST_VERSION=${BOOST_VERSION}" >> "$GITHUB_ENV"
+          echo "BOOST_SOURCE_SHA256=${BOOST_SOURCE_SHA256}" >> "$GITHUB_ENV"
+
+      - name: Build libusb, PortAudio, FFTW, Boost, Hamlib
+        if: steps.libs-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          W="${GITHUB_WORKSPACE}"
+          .github/scripts/build-libusb-macos.sh 1.0.27 "${DEPLOYMENT_TARGET}" "$W/libusb-prefix"
+          .github/scripts/build-portaudio-macos.sh 19.7.0 "${DEPLOYMENT_TARGET}" "$W/portaudio-prefix"
+          .github/scripts/build-fftw-macos.sh "${DEPLOYMENT_TARGET}" "$W/fftw-prefix"
+          .github/scripts/build-boost-macos.sh "${BOOST_VERSION}" "${BOOST_SOURCE_SHA256}" "${ARCH}" \
+            "${DEPLOYMENT_TARGET}" "$W/boost-static-prefix"
+          .github/scripts/build-hamlib-macos.sh "${HAMLIB_BRANCH}" "${DEPLOYMENT_TARGET}" \
+            "$W/hamlib-prefix" "$W/libusb-prefix"
+
+      - name: Save libraries cache
+        if: steps.libs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            libusb-prefix
+            portaudio-prefix
+            fftw-prefix
+            boost-static-prefix
+            hamlib-prefix
+          key: ${{ steps.libs-cache.outputs.cache-primary-key }}
+
+      # ---------- DUBX ----------
+      - name: Configure DUBX
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/qt-prefix/lib/pkgconfig:${{ github.workspace }}/boost-static-prefix/lib/pkgconfig:${{ github.workspace }}/fftw-prefix/lib/pkgconfig:${{ github.workspace }}/libusb-prefix/lib/pkgconfig:${{ github.workspace }}/portaudio-prefix/lib/pkgconfig:${{ github.workspace }}/hamlib-prefix/lib/pkgconfig
+        run: |
+          W="${GITHUB_WORKSPACE}"
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$W/qt-prefix;$W/boost-static-prefix;$W/fftw-prefix;$W/libusb-prefix;$W/portaudio-prefix;$W/hamlib-prefix" \
+            -DBoost_USE_STATIC_LIBS=ON -DBOOST_ROOT="$W/boost-static-prefix" -DBoost_NO_SYSTEM_PATHS=ON \
+            -DFFTW3_ROOT_DIR="$W/fftw-prefix" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_Fortran_COMPILER="${{ steps.fc.outputs.path }}" \
+            -DCMAKE_Fortran_FLAGS="${{ steps.fc.outputs.fortran_runtime_flags }} -fallow-argument-mismatch -std=legacy -ffree-line-length-none" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -Wno-error" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ steps.fc.outputs.runtime_link_flags }}" \
+            -DCMAKE_INSTALL_RPATH="$W/qt-prefix/lib;$W/fftw-prefix/lib;$W/libusb-prefix/lib;$W/portaudio-prefix/lib;$W/hamlib-prefix/lib" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPLOYMENT_TARGET}" \
+            -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
+            -DWSJT_SKIP_MANPAGES=ON -DWSJT_GENERATE_DOCS=OFF \
+            -DWSJT_ENABLE_TESTS=OFF \
+            -DWSJT_FFTW_VERSION="${FFTW_VERSION}" \
+            -DWSJT_MACOS_LIBGOMP_LIBRARY="${{ steps.fc.outputs.libgomp }}" \
+            -Wno-dev
+
+      - name: Build DUBX
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: Install app bundle
+        run: |
+          rm -rf stage
+          cmake --install build --prefix "${GITHUB_WORKSPACE}/stage"
+          APP="stage/dubx.app"
+          test -d "$APP" || { echo "::error::no $APP"; ls -la stage; exit 1; }
+          ls -la "$APP/Contents/MacOS"
+          for bin in dubx jt9 dubwide; do
+            test -x "$APP/Contents/MacOS/$bin" || { echo "::error::missing $bin in the bundle"; exit 1; }
+          done
+          lipo -archs "$APP/Contents/MacOS/dubx"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Contents/Info.plist"
+
+      - name: Deploy Qt and libraries into the bundle
+        run: |
+          .github/scripts/deploy-macos-app.sh \
+            --app "${GITHUB_WORKSPACE}/stage/dubx.app" \
+            --workspace-prefix "${GITHUB_WORKSPACE}" \
+            --qt-prefix "${GITHUB_WORKSPACE}/qt-prefix" \
+            --boost-prefix "${GITHUB_WORKSPACE}/boost-static-prefix" \
+            --fftw-prefix "${GITHUB_WORKSPACE}/fftw-prefix" \
+            --libusb-prefix "${GITHUB_WORKSPACE}/libusb-prefix" \
+            --portaudio-prefix "${GITHUB_WORKSPACE}/portaudio-prefix" \
+            --fortran-prefix "${{ steps.fc.outputs.prefix }}" \
+            --fortran-original-prefix "${{ steps.fc.outputs.original_prefix }}" \
+            --gcc-lib "${{ steps.fc.outputs.runtime_lib_dir }}" \
+            --homebrew-prefix "${HOMEBREW_PREFIX}"
+
+      - name: Ad-hoc sign (no Apple Developer ID)
+        run: |
+          APP="stage/dubx.app"
+          ENT="${GITHUB_WORKSPACE}/entitlements.plist"
+          find "$APP/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm +111 \) \
+            -exec codesign --force --options runtime --sign - {} \; 2>/dev/null || true
+          find "$APP/Contents/Frameworks" -name "*.framework" -type d | while read -r fw; do
+            codesign --force --options runtime --sign - "$fw"
+          done
+          find "$APP/Contents/PlugIns" -type f -name "*.dylib" \
+            -exec codesign --force --options runtime --sign - {} \; 2>/dev/null || true
+          find "$APP/Contents/MacOS" -type f -perm +111 \
+            -exec codesign --force --options runtime --entitlements "$ENT" --sign - {} \;
+          codesign --force --options runtime --entitlements "$ENT" --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Smoke start (offscreen)
+        run: |
+          APP="stage/dubx.app"
+          QT_QPA_PLATFORM=offscreen "$APP/Contents/MacOS/dubx" > smoke.log 2>&1 &
+          pid=$!
+          sleep 20
+          if kill -0 $pid 2>/dev/null; then
+            echo "dubx is running after 20 s"; kill $pid || true
+          else
+            wait $pid; rc=$?
+            echo "dubx exited with $rc"; cat smoke.log
+          fi
+          tail -40 smoke.log || true
+
+      - name: Check file names
+        run: |
+          echo "Files whose name contains 'wsjt' (should be none):"
+          find stage/dubx.app -iname '*wsjt*' | tee wsjt-names.txt
+          [ ! -s wsjt-names.txt ] || echo "::warning::bundle has file names with wsjt"
+
+      - name: Component package
+        run: |
+          PAYLOAD="$RUNNER_TEMP/payload"
+          rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD/Applications"
+          cp -R stage/dubx.app "$PAYLOAD/Applications/"
+          pkgbuild --analyze --root "$PAYLOAD" "$RUNNER_TEMP/components.plist"
+          /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$RUNNER_TEMP/components.plist"
+          /usr/libexec/PlistBuddy -c "Set :0:BundleIsVersionChecked false" "$RUNNER_TEMP/components.plist"
+          /usr/libexec/PlistBuddy -c "Set :0:BundleOverwriteAction upgrade" "$RUNNER_TEMP/components.plist"
+          pkgbuild --root "$PAYLOAD" --component-plist "$RUNNER_TEMP/components.plist" \
+            --identifier "com.ea8dub.dubx.${ARCH}" --version "${VERSION//-dub/.}" \
+            --install-location / "dubx-${ARCH}.pkg"
+          ls -la "dubx-${ARCH}.pkg"
+
+      - name: Upload component package
+        uses: actions/upload-artifact@v4
+        with:
+          name: dubx-component-${{ matrix.arch }}
+          path: dubx-${{ matrix.arch }}.pkg
+          retention-days: 7
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dubx-logs-${{ matrix.arch }}
+          path: |
+            build/CMakeFiles/CMakeOutput.log
+            build/CMakeFiles/CMakeError.log
+            macdeployqt.log
+            smoke.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  package:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            COPYING
+            DUBX-NOTICE.txt
+            Darwin
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dubx-component-*
+          merge-multiple: true
+          path: comp
+
+      - name: Build the single installer
+        run: bash Darwin/make-dubx-pkg.sh "${VERSION}" comp "DUBX-EA8DUB-${VERSION}-macOS.pkg"
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: DUBX-EA8DUB-${{ inputs.version }}-macOS
+          path: DUBX-EA8DUB-${{ inputs.version }}-macOS.pkg
+          retention-days: 30
