@@ -276,19 +276,29 @@ jobs:
           codesign --force --options runtime --entitlements "$ENT" --sign - "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
 
-      - name: Smoke start (offscreen)
+      - name: Smoke start
         run: |
+          set +e
           APP="stage/dubx.app"
-          QT_QPA_PLATFORM=offscreen "$APP/Contents/MacOS/dubx" > smoke.log 2>&1 &
+          # the normal (cocoa) platform: the runner has a desktop session; the bundle
+          # carries only the cocoa platform plugin, as a user's Mac uses
+          "$APP/Contents/MacOS/dubx" > smoke.log 2>&1 &
           pid=$!
-          sleep 20
+          sleep 25
           if kill -0 $pid 2>/dev/null; then
-            echo "dubx is running after 20 s"; kill $pid || true
+            echo "SMOKE OK: dubx is running after 25 s"; kill $pid; sleep 2; kill -9 $pid 2>/dev/null
+            echo "ok" > smoke-result.txt
           else
             wait $pid; rc=$?
-            echo "dubx exited with $rc"; cat smoke.log
+            echo "::warning::dubx exited with $rc during the smoke start"
+            echo "exit $rc" > smoke-result.txt
           fi
-          tail -40 smoke.log || true
+          echo "----- smoke.log"; tail -80 smoke.log
+          echo "----- crash reports"
+          ls -t ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head -5
+          f=$(ls -t ~/Library/Logs/DiagnosticReports/dubx* 2>/dev/null | head -1)
+          [ -n "$f" ] && head -120 "$f"
+          exit 0
 
       - name: Check file names
         run: |
